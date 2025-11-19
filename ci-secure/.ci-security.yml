@@ -1,0 +1,163 @@
+stages:
+  - gitleaks-scan
+  - dependency-scan
+  - sast-scan
+  - dast-scan
+  - security-report
+
+variables:
+  GIT_STRATEGY: clone
+  DOCKER_DRIVER: overlay2
+
+cache:
+  paths:
+    - /tmp/zap.tar.gz
+
+# SECRETS SCANNING
+secret_leaks:
+  stage: gitleaks-scan
+  image:
+    name: zricethezav/gitleaks:latest
+    entrypoint: [""]
+  allow_failure: true
+  script:
+    - /usr/bin/gitleaks detect --source=$(pwd) -v -f json -r ./leaks-report.json --exit-code=0
+  artifacts:
+    when: always
+    paths:
+      - "./leaks-report.json"
+    expire_in: 30 days
+
+trufflehog:
+  stage: gitleaks-scan
+  image: 
+    name: trufflesecurity/trufflehog:latest
+    entrypoint: [""]
+  script:
+    - trufflehog filesystem . --no-update --only-verified --json > trufflehog-report.json
+  artifacts:
+    paths:
+      - trufflehog-report.json
+    when: always
+    expire_in: 30 days
+
+# DEPENDENCY SCANNING
+trivy_dependencies:
+  stage: dependency-scan
+  image: 
+    name: aquasec/trivy:latest
+    entrypoint: [""]  
+  script:
+    - |
+      echo "Running Trivy filesystem scan..."
+      trivy fs . --scanners vuln --format json --output trivy-deps-report.json --exit-code 0
+      echo "Trivy scan completed. Report size:"
+      ls -la trivy-deps-report.json || echo "No report generated"
+      # If no vulnerabilities found, create an empty report
+      if [ ! -f "trivy-deps-report.json" ] || [ ! -s "trivy-deps-report.json" ]; then
+        echo '{"Results": [], "version": "0.0.0"}' > trivy-deps-report.json
+      fi
+  artifacts:
+    when: always
+    paths:
+      - "trivy-deps-report.json"
+    reports:
+      sast: trivy-deps-report.json
+    expire_in: 30 days
+
+# SAST SCANNING
+semgrep_sast:
+  stage: sast-scan
+  image: returntocorp/semgrep:latest
+  variables:
+    SEMGREP_SEND_METRICS: "off"
+    LANG: C.UTF-8
+    SEMGREP_SKIP_DOCKER_CHECK: "1"
+  before_script:
+    - apk add --no-cache jq icu-data-full 2>/dev/null || echo "jq/icu installation skipped"
+    - chmod +x ci-secure/semgrep_scan.sh
+  script:
+    - echo "=== Running Semgrep Security Scan ==="
+    - ./ci-secure/semgrep_scan.sh full
+  artifacts:
+    when: always
+    paths:
+      - gl-semgrep-sast-report.json
+      - semgrep-report.html
+      - semgrep-raw.json
+    reports:
+      sast: gl-semgrep-sast-report.json
+    expire_in: 30 days
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+sonarqube_scan:
+  stage: sast-scan
+  image:
+    name: sonarsource/sonar-scanner-cli:latest
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+    SONAR_USER_HOME: "${CI_PROJECT_DIR}/.sonar"
+  cache:
+    key: "${CI_JOB_NAME}"
+    paths:
+      - .sonar/cache
+  script:
+    - |
+      echo "Starting SonarQube analysis for branch: ${CI_COMMIT_REF_NAME}"
+      sonar-scanner \
+        -Dsonar.sources=. \
+        -Dsonar.sourceEncoding=UTF-8 \
+        -Dsonar.qualitygate.wait=false \
+        -Dsonar.qualitygate.name="AIVIE Gate" \
+        -Dsonar.projectKey=${CI_PROJECT_PATH_SLUG}-${CI_COMMIT_REF_SLUG} \
+        -Dsonar.projectName="${CI_PROJECT_NAME} - ${CI_COMMIT_REF_NAME}" \
+        -Dsonar.exclusions=**/i18n/**,**/node_modules/**,**/vendor/**,**/test/**,**/tests/**,**/dist/**,**/build/**,**/*.min.js,**/*.min.css
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+zap_scan:
+  stage: dast-scan
+  image: alpine:latest
+  variables:
+    TARGET_URL: "https://aivie-tnt.sains.com.my/apps"
+    ZAP_API_URL: "http://172.26.92.185:5000"
+    SCAN_MODE: "baseline" # Options: baseline (fast), quick, full (slow)
+  before_script:
+    - chmod +x ci-secure/zap_scan.sh
+  script:
+    - ./ci-secure/zap_scan.sh
+  artifacts:
+    when: always
+    paths:
+      - "zap-security-report.html"  
+      - "response.json"            
+    expire_in: 30 days
+  allow_failure: true
+  timeout: 15 minutes
+
+security_dashboard:
+  stage: security-report
+  image: alpine:latest
+  needs:  
+    - secret_leaks
+    - trufflehog
+    - trivy_dependencies
+    - semgrep_sast
+    # - sonarqube_scan
+    - zap_scan
+  before_script:
+    - apk add --no-cache bash jq curl
+    - chmod +x ci-secure/generate_security_dashboard.sh
+  script:
+    - ./ci-secure/generate_security_dashboard.sh
+  artifacts:
+    when: always
+    paths:
+      - security-dashboard.html
+      - comprehensive-security-report.json
+    expire_in: 30 days
+  allow_failure: true

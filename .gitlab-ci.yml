@@ -1,0 +1,10 @@
+include:
+  - local: 'ci-secure/.ci-security.yml'
+
+default:
+  tags:
+    - svr-runner-2
+
+
+
+
